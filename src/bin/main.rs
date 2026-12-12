@@ -8,8 +8,7 @@
 #![deny(clippy::large_stack_frames)]
 
 use alloc::string::String;
-use ble_sniffer_esp32::ble;
-use bt_hci::controller::ExternalController;
+use wifi_sniffer_esp32::wifi_sniff;
 use defmt::{Debug2Format, Str, dbg, debug, error, info, warn};
 use embassy_executor::{SendSpawner, Spawner};
 use embassy_net::driver::TxToken;
@@ -21,8 +20,7 @@ use esp_hal::gpio::{Level, Output, OutputConfig};
 use esp_hal::time::Instant;
 use esp_hal::timer::timg::TimerGroup;
 use esp_println as _;
-use esp_radio::ble::controller::BleConnector;
-use esp_radio::wifi::{ConnectionError, Interface, Ssid, WifiController};
+use esp_radio::wifi::{ConnectionError, Interface, PowerSaveMode, Ssid, WifiController};
 use esp_rtos::embassy::Executor;
 use rust_mqtt::buffer::AllocBuffer;
 use rust_mqtt::client::Client;
@@ -51,7 +49,16 @@ const SSID: &'static str = env!("SSID");
 const PSSWD: &'static str = env!("PASSWORD");
 const BROKER_IP: &'static str = "172.16.78.100";
 const BROKER_PORT: &'static str = "1883";
-const HELLO_WORLD_U8: &'static [u8] = "Hello, World!".as_bytes();
+
+/// Name of this sensor, chosen at build/flash time like SSID and PASSWORD:
+///   SENSOR_ID=sensor3 cargo run --release
+/// Every sensor must get a different value. It becomes both the MQTT topic
+/// (`sensors/<SENSOR_ID>`, which the aggregator uses to tell sensors apart) and
+/// the MQTT client ID (the broker disconnects a client when another one
+/// connects with the same ID).
+const SENSOR_ID: &'static str = env!("SENSOR_ID");
+const MQTT_TOPIC: &'static str = concat!("sensors/", env!("SENSOR_ID"));
+const MQTT_CLIENT_ID: &'static str = concat!("wifi-sniffer-", env!("SENSOR_ID"));
 
 /// Total number of WiFi connection attempts before giving up.
 const WIFI_MAX_ATTEMPTS: u32 = 3;
@@ -111,7 +118,8 @@ async fn main(spawner: Spawner) -> ! {
     info!("Peripherals configured.");
 
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 73744);
-    // COEX needs more RAM - so we've added some more
+    // Second heap region kept from the BLE version (it was added for BLE/WiFi
+    // coexistence, which this firmware no longer uses).
     esp_alloc::heap_allocator!(size: 64 * 1024);
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
@@ -141,18 +149,6 @@ async fn main(spawner: Spawner) -> ! {
         WIFI_RES.init(embassy_net::StackResources::new()),
         Default::default(),
     );
-
-    let transport = match BleConnector::new(peripherals.BT, Default::default()) {
-        Ok(trs) => {
-            info!("BLE connector ok.");
-            trs
-        }
-        Err(e) => {
-            error!("Error while initializing BLE connector: {:?}", e);
-            led.fatal();
-        }
-    };
-    let ble_controller = ExternalController::<_, 1>::new(transport);
 
     match run_wifi(wifi_runner) {
         Ok(token) => {
@@ -267,7 +263,7 @@ async fn main(spawner: Spawner) -> ! {
         .connect(
             tcp_socket,
             &mqtt_connect_options,
-            Some(MqttString::from_str("rust-mqtt-demo").unwrap()),
+            Some(MqttString::from_str(MQTT_CLIENT_ID).unwrap()),
         )
         .await
     {
@@ -280,16 +276,30 @@ async fn main(spawner: Spawner) -> ! {
         }
     };
 
-    //TODO: error handling. Per ora evito, la stringa è hard-coded.
-    let topic = MqttString::from_str("sensors/raw/sensor1").unwrap();
-    let topic_reference = TopicReference::Name(TopicName::new(topic).unwrap());
+    // Power saving would let the radio sleep between beacons and miss frames.
+    // esp-radio's default is already `None`; set it explicitly so it stays that way.
+    if let Err(e) = wifi_controller.set_power_saving(PowerSaveMode::None) {
+        error!("Error while disabling WiFi power saving: {:?}", e);
+        led.fatal();
+    }
+
+    // While connected as a station, the radio is locked to the access point's
+    // channel, so the sniffer listens on that channel only.
+    match wifi_controller.channel() {
+        Ok((primary, _)) => info!("Sniffing on channel {} (the access point's).", primary),
+        Err(e) => warn!("Could not read WiFi channel: {:?}", e),
+    }
 
     // Green: everything is up and running.
     led.set(false, true, false);
-    info!("Initialization complete! Starting BT stack...");
+    info!(
+        "Initialization complete! Sensor {} publishing to {}. Starting WiFi sniffer...",
+        SENSOR_ID, MQTT_TOPIC
+    );
 
-    if let Err(e) = ble::run(ble_controller, mqtt_client).await {
-        error!("BLE stack stopped with an error: {:?}", Debug2Format(&e));
+    let sniffer = wifi_controller.sniffer();
+    if let Err(e) = wifi_sniff::run(sniffer, mqtt_client, MQTT_TOPIC).await {
+        error!("WiFi sniffer stopped with an error: {:?}", e);
         led.fatal();
     }
 
