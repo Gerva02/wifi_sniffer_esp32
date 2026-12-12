@@ -58,3 +58,16 @@ publisher sends each item to MQTT. What is different and why:
 
 **Payload is unchanged:** 7 bytes, MAC (6) + RSSI (i8). `aggregator.py` with
 `struct.unpack("<6sb", ...)` reads it as is.
+
+## Second change (after the first hardware test)
+
+The board stopped after `IP address: 10.31.81.223/24`: the broker address was
+hard-coded to `172.16.78.100` (from the BLE version), which is not on that
+network, and the TCP connect had no timeout, so it waited forever.
+
+`src/bin/main.rs`:
+- `BROKER_IP` is now read at build time (`env!("BROKER_IP")`, required) and
+  `BROKER_PORT` optionally (`option_env!`, default `"1883"`).
+- TCP connect and MQTT CONNECT are wrapped in `with_timeout(10 s)`; on timeout
+  the log says which address it tried and the LED goes red.
+- A `Connecting to broker ...` log line before the connect.

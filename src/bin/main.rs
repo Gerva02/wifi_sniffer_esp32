@@ -47,8 +47,17 @@ esp_bootloader_esp_idf::esp_app_desc!();
 //rust-analyzer afferma che la variabile non è definita: ignorare, da fornire in sede di compilazione tramite riga di comando, almeno per ora.
 const SSID: &'static str = env!("SSID");
 const PSSWD: &'static str = env!("PASSWORD");
-const BROKER_IP: &'static str = "172.16.78.100";
-const BROKER_PORT: &'static str = "1883";
+/// MQTT broker address, chosen at build/flash time (like SSID and PASSWORD):
+///   BROKER_IP=10.31.81.10 cargo run --release
+/// It must be reachable from the network the board joins. BROKER_PORT is
+/// optional and defaults to 1883.
+const BROKER_IP: &'static str = env!("BROKER_IP");
+const BROKER_PORT: &'static str = match option_env!("BROKER_PORT") {
+    Some(port) => port,
+    None => "1883",
+};
+/// How long to wait for the broker before giving up (red LED) instead of hanging.
+const BROKER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Name of this sensor, chosen at build/flash time like SSID and PASSWORD:
 ///   SENSOR_ID=sensor3 cargo run --release
@@ -241,12 +250,22 @@ async fn main(spawner: Spawner) -> ! {
         },
     };
 
-    match tcp_socket.connect(broker_endpoint).await {
-        Ok(_) => {
+    info!("Connecting to broker {}:{}...", BROKER_IP, BROKER_PORT);
+    match with_timeout(BROKER_TIMEOUT, tcp_socket.connect(broker_endpoint)).await {
+        Ok(Ok(_)) => {
             info!("TCP socket connected successfully to broker.")
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             error!("Error while connecting TCP socket to broker: {:?}", e);
+            led.fatal();
+        }
+        Err(_) => {
+            error!(
+                "No answer from broker {}:{} after {} s. Is BROKER_IP right and on this network?",
+                BROKER_IP,
+                BROKER_PORT,
+                BROKER_TIMEOUT.as_secs()
+            );
             led.fatal();
         }
     };
@@ -259,19 +278,25 @@ async fn main(spawner: Spawner) -> ! {
         .clean_start()
         .session_expiry_interval(SessionExpiryInterval::NeverEnd);
 
-    match mqtt_client
-        .connect(
+    match with_timeout(
+        BROKER_TIMEOUT,
+        mqtt_client.connect(
             tcp_socket,
             &mqtt_connect_options,
             Some(MqttString::from_str(MQTT_CLIENT_ID).unwrap()),
-        )
-        .await
+        ),
+    )
+    .await
     {
-        Ok(_) => {
+        Ok(Ok(_)) => {
             info!("MQTT client connected successfully.")
         }
-        Err(_) => {
+        Ok(Err(_)) => {
             error!("Error while connecting MQTT client.");
+            led.fatal();
+        }
+        Err(_) => {
+            error!("MQTT broker did not answer the CONNECT within {} s.", BROKER_TIMEOUT.as_secs());
             led.fatal();
         }
     };

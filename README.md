@@ -9,17 +9,18 @@ See `CHANGES.md` for exactly what differs from the BLE code.
 
 ## Build and flash
 
-Three values are set at build time. `SENSOR_ID` is new and must be different on
-every sensor:
+Four values are set at build time. `SENSOR_ID` must be different on every
+sensor. `BROKER_IP` is the address of the machine running the MQTT broker, on the
+same network the board joins (`BROKER_PORT` is optional, default 1883):
 
 ```powershell
 # PowerShell
-$env:SSID="..."; $env:PASSWORD="..."; $env:SENSOR_ID="sensor1"
+$env:SSID="..."; $env:PASSWORD="..."; $env:SENSOR_ID="sensor1"; $env:BROKER_IP="10.31.81.x"
 cargo run --release
 ```
 ```bash
 # bash
-SSID=... PASSWORD=... SENSOR_ID=sensor1 cargo run --release
+SSID=... PASSWORD=... SENSOR_ID=sensor1 BROKER_IP=10.31.81.x cargo run --release
 ```
 
 The sensor publishes to `sensors/<SENSOR_ID>` with MQTT client ID
@@ -42,3 +43,6 @@ access point's channel. So the sniffing channel cannot be chosen separately at
 flash time; it is whatever channel the router uses (printed in the log at
 start-up). To pick a channel, set it on the router. Phones doing an active scan
 send probe requests on each channel in turn, so a single channel still sees them.
+
+If the broker cannot be reached, the board now logs an error after 10 s and the
+LED turns red, instead of hanging after "IP address: ...".
